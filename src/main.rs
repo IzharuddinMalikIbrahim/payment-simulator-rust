@@ -1,143 +1,274 @@
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::fs;
 use std::io::{self, Write};
+use std::path::PathBuf;
+use uuid::Uuid;
 
-// status transaksi
-#[derive(Debug, Clone, Copy, PartialEq)]
+// ==========================================
+// CONFIGURATION
+// ==========================================
+
+const DATABASE_FILE: &str = "payments.json";
+const MIN_PAYMENT_AMOUNT: u64 = 1_000;
+
+// ==========================================
+// 1. PAYMENT STATUS
+// ==========================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum PaymentStatus {
     Pending,
     Paid,
     Failed,
+    Expired,
 }
 
-// Data Transaksi
-#[derive(Debug, Clone)]
+// ==========================================
+// 2. CUSTOMER MODEL
+// ==========================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Customer {
+    name: String,
+}
+
+// ==========================================
+// 3. PAYMENT METHOD
+// ==========================================
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+enum Bank {
+    Bca,
+    Bni,
+    Bri,
+    Mandiri,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum PaymentMethod {
+    Qris,
+    VirtualAccount { bank: Bank },
+}
+
+// ==========================================
+// 4. PAYMENT INSTRUCTION
+// ==========================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum PaymentInstruction {
+    Qris { qr_payload: String },
+
+    VirtualAccount { bank: Bank, account_number: String },
+}
+
+// ==========================================
+// 5. PAYMENT MODEL
+// ==========================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Payment {
-    id: u64,
-    customer: String,
+    id: Uuid,
+    customer: Customer,
     amount: u64,
+    method: PaymentMethod,
     status: PaymentStatus,
+    instruction: PaymentInstruction,
 }
 
-// Payment Simulator
-struct PaymentSimulator {
-    payments: HashMap<u64, Payment>,
-    next_id: u64,
+// ==========================================
+// 6. PAYMENT GATEWAY TRAIT
+// ==========================================
+
+trait PaymentGateway {
+    fn create_instruction(
+        &self,
+        payment_id: Uuid,
+        method: &PaymentMethod,
+    ) -> Result<PaymentInstruction, String>;
 }
 
-impl PaymentSimulator {
-    // Membuat instance baru
-    fn new() -> Self {
-        Self {
-            payments: HashMap::new(),
-            next_id: 1,
+// ==========================================
+// 7. MOCK PAYMENT GATEWAY
+// ==========================================
+
+struct MockPaymentGateway;
+
+impl PaymentGateway for MockPaymentGateway {
+    fn create_instruction(
+        &self,
+        payment_id: Uuid,
+        method: &PaymentMethod,
+    ) -> Result<PaymentInstruction, String> {
+        match method {
+            PaymentMethod::Qris => {
+                let payload = format!("RUSTPAY://QRIS/{}", payment_id);
+
+                Ok(PaymentInstruction::Qris {
+                    qr_payload: payload,
+                })
+            }
+
+            PaymentMethod::VirtualAccount { bank } => {
+                let compact_id = payment_id.simple().to_string();
+
+                let account_number = format!("8800{}", &compact_id[..10]);
+
+                Ok(PaymentInstruction::VirtualAccount {
+                    bank: *bank,
+                    account_number,
+                })
+            }
         }
     }
+}
 
-    // Membuat transaksi
-    fn create_payment(
+// ==========================================
+// 8. PAYMENT STORE
+// ==========================================
+
+struct PaymentStore {
+    payments: Vec<Payment>,
+    file_path: PathBuf,
+}
+
+impl PaymentStore {
+    // --------------------------------------
+    // LOAD DATA FROM JSON
+    // --------------------------------------
+
+    fn load(file_path: impl Into<PathBuf>) -> Result<Self, String> {
+        let file_path = file_path.into();
+
+        let payments = match fs::read_to_string(&file_path) {
+            Ok(content) => serde_json::from_str::<Vec<Payment>>(&content)
+                .map_err(|error| format!("Gagal membaca JSON: {}", error))?,
+
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+
+            Err(error) => {
+                return Err(format!("Gagal membaca file: {}", error));
+            }
+        };
+
+        Ok(Self {
+            payments,
+            file_path,
+        })
+    }
+
+    // --------------------------------------
+    // SAVE DATA TO JSON
+    // --------------------------------------
+
+    fn save(&self) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(&self.payments)
+            .map_err(|error| format!("Gagal mengubah data JSON: {}", error))?;
+
+        fs::write(&self.file_path, json)
+            .map_err(|error| format!("Gagal menyimpan data: {}", error))?;
+
+        Ok(())
+    }
+
+    // --------------------------------------
+    // CREATE PAYMENT
+    // --------------------------------------
+
+    fn create_payment<G: PaymentGateway>(
         &mut self,
-        customer: String,
+        gateway: &G,
+        customer: Customer,
         amount: u64,
-    ) -> Result<u64, String> {
-        if customer.trim().is_empty() {
+        method: PaymentMethod,
+    ) -> Result<Payment, String> {
+        if customer.name.trim().is_empty() {
             return Err("Nama customer wajib diisi".to_string());
         }
 
-        if amount < 1_000 {
-            return Err("Minimum pembayaran adalah Rp1.000".to_string());
+        if amount < MIN_PAYMENT_AMOUNT {
+            return Err("Minimum pembayaran Rp1.000".to_string());
         }
 
-        let id = self.next_id;
+        let id = Uuid::new_v4();
+
+        let instruction = gateway.create_instruction(id, &method)?;
 
         let payment = Payment {
             id,
             customer,
             amount,
+            method,
             status: PaymentStatus::Pending,
+            instruction,
         };
 
-        self.payments.insert(id, payment);
-        self.next_id += 1;
+        self.payments.push(payment.clone());
 
-        Ok(id)
-    }
-
-    // Simulasi Pembayaran Berhasil
-    fn simulate_payment(
-        &mut self,
-        id: u64,
-    ) -> Result<(), String> {
-        let payment = self.payments.get_mut(&id).ok_or_else(|| "Transaksi tidak ditemukan".to_string())?;
-
-        match payment.status {
-            PaymentStatus::Pending => {
-                payment.status = PaymentStatus::Paid;
-                Ok(())
-            }
-
-            PaymentStatus::Paid => {
-                Err("Transaksi sudah dibayar".to_string())
-            }
-
-            PaymentStatus::Failed => {
-                Err("Transaksi gagal".to_string())
-            }
+        // Jika penyimpanan gagal, batalkan penambahan di memory.
+        if let Err(error) = self.save() {
+            self.payments.pop();
+            return Err(error);
         }
+
+        Ok(payment)
     }
 
-    // ======================================
-    // SIMULATE PAYMENT FAILED
-    // TANTANGAN 1
-    // ======================================
-    fn simulate_failed_payment(
-        &mut self,
-        id: u64,
-    ) -> Result<(), String> {
-        
-        let payment = self.payments.get_mut(&id).ok_or_else(|| "Transaksi tidak ditemukan".to_string())?;
+    // --------------------------------------
+    // UPDATE PAYMENT STATUS
+    // --------------------------------------
 
-        match payment.status {
+    fn update_status(&mut self, id: Uuid, new_status: PaymentStatus) -> Result<(), String> {
+        let index = self
+            .payments
+            .iter()
+            .position(|payment| payment.id == id)
+            .ok_or_else(|| "Transaksi tidak ditemukan".to_string())?;
 
-            PaymentStatus::Pending => {
-                payment.status = PaymentStatus::Failed;
-                Ok(())
-            }
+        let current_status = self.payments[index].status;
 
-            PaymentStatus::Paid => {
-                Err(
-                    "Transaksi sudah dibayar".to_string()
-                )
-            }
-
-            PaymentStatus::Failed => {
-                Err(
-                    "Transaksi sudah FAILED".to_string()
-                )
-            }
+        if current_status != PaymentStatus::Pending {
+            return Err(format!(
+                "Transaksi tidak dapat diubah dari {:?}",
+                current_status
+            ));
         }
+
+        if new_status == PaymentStatus::Pending {
+            return Err("Status tujuan tidak valid".to_string());
+        }
+
+        self.payments[index].status = new_status;
+
+        // Kembalikan status jika penyimpanan gagal.
+        if let Err(error) = self.save() {
+            self.payments[index].status = current_status;
+            return Err(error);
+        }
+
+        Ok(())
     }
 
-    // Mendapatkan detail transaksi
-    fn get_payment(&self, id: u64) -> Option<&Payment> {
-        self.payments.get(&id)
+    // --------------------------------------
+    // GET PAYMENT DETAIL
+    // --------------------------------------
+
+    fn get_payment(&self, id: Uuid) -> Option<&Payment> {
+        self.payments.iter().find(|payment| payment.id == id)
     }
 
-    // ======================================
+    // --------------------------------------
     // GET ALL PAYMENTS
-    // TANTANGAN 2
-    // ======================================
-    fn get_all_payments(&self) -> Vec<&Payment> {
+    // --------------------------------------
 
-        let mut payments: Vec<&Payment> = self.payments.values().collect();
-
-        // Urutkan berdasarkan transaction ID
-        payments.sort_by_key(|payment| payment.id);
-
-        payments
+    fn get_all_payments(&self) -> &[Payment] {
+        &self.payments
     }
 }
 
-// Membaca input terminal
+// ==========================================
+// 9. TERMINAL INPUT
+// ==========================================
+
 fn input(prompt: &str) -> String {
     print!("{}", prompt);
 
@@ -145,194 +276,407 @@ fn input(prompt: &str) -> String {
 
     let mut value = String::new();
 
-    io::stdin().read_line(&mut value).expect("Gagal membaca input");
+    io::stdin()
+        .read_line(&mut value)
+        .expect("Gagal membaca input");
 
     value.trim().to_string()
 }
 
-// Main
+fn input_uuid(prompt: &str) -> Option<Uuid> {
+    let value = input(prompt);
+
+    match Uuid::parse_str(&value) {
+        Ok(id) => Some(id),
+
+        Err(_) => {
+            println!("Transaction ID tidak valid");
+            None
+        }
+    }
+}
+
+// ==========================================
+// 10. CHOOSE PAYMENT METHOD
+// ==========================================
+
+fn choose_payment_method() -> Option<PaymentMethod> {
+    println!("\nPilih metode pembayaran:");
+    println!("1. QRIS");
+    println!("2. Virtual Account");
+
+    match input("Pilihan: ").as_str() {
+        "1" => Some(PaymentMethod::Qris),
+
+        "2" => {
+            println!("\nPilih bank:");
+            println!("1. BCA");
+            println!("2. BNI");
+            println!("3. BRI");
+            println!("4. Mandiri");
+
+            let bank = match input("Pilihan bank: ").as_str() {
+                "1" => Bank::Bca,
+                "2" => Bank::Bni,
+                "3" => Bank::Bri,
+                "4" => Bank::Mandiri,
+
+                _ => {
+                    println!("Bank tidak tersedia");
+                    return None;
+                }
+            };
+
+            Some(PaymentMethod::VirtualAccount { bank })
+        }
+
+        _ => {
+            println!("Metode pembayaran tidak tersedia");
+            None
+        }
+    }
+}
+
+// ==========================================
+// 11. DISPLAY PAYMENT
+// ==========================================
+
+fn print_payment(payment: &Payment) {
+    println!("\n------------------------------");
+    println!("TRANSACTION DETAIL");
+    println!("------------------------------");
+
+    println!("ID       : {}", payment.id);
+    println!("Customer : {}", payment.customer.name);
+    println!("Amount   : Rp{}", payment.amount);
+    println!("Method   : {:?}", payment.method);
+    println!("Status   : {:?}", payment.status);
+
+    match &payment.instruction {
+        PaymentInstruction::Qris { qr_payload } => {
+            println!("QR Payload: {}", qr_payload);
+        }
+
+        PaymentInstruction::VirtualAccount {
+            bank,
+            account_number,
+        } => {
+            println!("Bank     : {:?}", bank);
+            println!("VA Number: {}", account_number);
+        }
+    }
+
+    println!("------------------------------");
+}
+
+// ==========================================
+// 12. UPDATE PAYMENT STATUS MENU
+// ==========================================
+
+fn update_payment_status(store: &mut PaymentStore, status: PaymentStatus) {
+    let id = match input_uuid("Transaction ID: ") {
+        Some(id) => id,
+
+        None => return,
+    };
+
+    match store.update_status(id, status) {
+        Ok(()) => {
+            println!("Payment berhasil diubah menjadi {:?}", status);
+        }
+
+        Err(error) => {
+            println!("Error: {}", error);
+        }
+    }
+}
+
+// ==========================================
+// 13. MAIN APPLICATION
+// ==========================================
+
 fn main() {
-    let mut simulator = PaymentSimulator::new();
+    let mut store = match PaymentStore::load(DATABASE_FILE) {
+        Ok(store) => store,
+
+        Err(error) => {
+            eprintln!("Database error: {}", error);
+            return;
+        }
+    };
+
+    let gateway = MockPaymentGateway;
+
+    println!("RustPay Payment Simulator v3");
+    println!("Total transaksi: {}", store.get_all_payments().len());
 
     loop {
-        println!("\n============================");
-        println!("     RUST PAYMENT SIMULATOR");
-        println!("============================");
-        println!("1. Create Payment");
-        println!("2. Simulate Payment");
-        println!("3. Check Payment");
-        println!("4. Exit");
+        println!("\n================================");
+        println!("       RUST PAYMENT SIMULATOR");
+        println!("================================");
 
-        let choice = input("Pilih menu: ");
+        println!("1. Create Payment");
+        println!("2. Simulate Payment Success");
+        println!("3. Simulate Payment Failed");
+        println!("4. Simulate Payment Expired");
+        println!("5. Check Payment");
+        println!("6. List All Payments");
+        println!("7. Exit");
+
+        let choice = input("\nPilih menu: ");
 
         match choice.as_str() {
+            // CREATE PAYMENT
             "1" => {
-                let customer = input("Nama customer: ");
+                println!("\n--- CREATE PAYMENT ---");
+
+                let customer = Customer {
+                    name: input("Nama customer: "),
+                };
 
                 let amount_input = input("Nominal pembayaran: ");
 
                 let amount: u64 = match amount_input.parse() {
                     Ok(value) => value,
+
                     Err(_) => {
-                        println!("Nominal harus berupa angka");
+                        println!("Nominal tidak valid");
                         continue;
                     }
                 };
 
-                match simulator.create_payment(customer, amount) {
-                    Ok(id) => {
-                        println!("Payment berhasil dibuat!");
-                        println!("Transaction ID: {}", id);
-                        println!("Status: PENDING");
+                let method = match choose_payment_method() {
+                    Some(method) => method,
+
+                    None => continue,
+                };
+
+                match store.create_payment(&gateway, customer, amount, method) {
+                    Ok(payment) => {
+                        println!("\nPayment berhasil dibuat!");
+                        print_payment(&payment);
                     }
+
                     Err(error) => {
                         println!("Error: {}", error);
                     }
                 }
             }
 
+            // PAYMENT SUCCESS
             "2" => {
-                let id_input = input("Transaction ID: ");
-
-                let id:u64 = match id_input.parse() {
-                    Ok(value) => value,
-                    Err(_) => {
-                        println!("Transaction ID tidak valid");
-                        continue;
-                    }
-                };
-
-                match simulator.simulate_payment(id) {
-                    Ok(()) => {
-                        println!("Payment berhasil!");
-                        println!("Status: PAID");
-                    }
-                    Err(error) => {
-                        println!("Error: {}", error);
-                    }
-                }
+                update_payment_status(&mut store, PaymentStatus::Paid);
             }
 
-            // "3" => {
-            //     let id_input = input("Transaction ID: ");
-
-            //     let id: u64 = match id_input.parse() {
-            //         Ok(value) => value,
-            //         Err(_) => {
-            //             println!("Transaction ID tidak valid");
-            //             continue;
-            //         }
-            //     };
-
-            //     match simulator.get_payment(id) {
-            //         Some(payment) => {
-            //             println!("\nPayment Detail");
-            //             println!("ID       : {}", payment.id);
-            //             println!("Customer : {}", payment.customer);
-            //             println!("Amount   : Rp{}", payment.amount);
-            //             println!("Status   : {:?}", payment.status);
-            //         }
-
-            //         None => {
-            //             println!("Transaksi tidak ditemukan");
-            //         }
-            //     }
-            // }
-
+            // PAYMENT FAILED
             "3" => {
-                
-                println!("\n--- PAYMENT FAILED ---");
-
-                let id_input = input("Transaction ID: ");
-
-                let id: u64 = match id_input.parse() {
-                    Ok(value) => value,
-                    Err(_) => {
-                        println!("Transaction ID tidak valid");
-                        continue;
-                    }
-                };
-
-                match simulator.simulate_failed_payment(id) {
-                    Ok(()) => {
-                        println!("Payment gagal!");
-                        println!("Status: FAILED");
-                    }
-                    Err(error) => {
-                        println!("Error: {}", error);
-                    }
-                }
+                update_payment_status(&mut store, PaymentStatus::Failed);
             }
 
-            // "4" => {
-            //     println!("Terima kasih!");
-            //     break;
-            // }
-
+            // PAYMENT EXPIRED
             "4" => {
+                update_payment_status(&mut store, PaymentStatus::Expired);
+            }
 
-                println!("\n--- PAYMENT DETAIL ---");
+            // CHECK PAYMENT
+            "5" => {
+                let id = match input_uuid("Transaction ID: ") {
+                    Some(id) => id,
 
-                let id_input = input("Transaction ID: ");
-
-                let id: u64 = match id_input.parse() {
-                    Ok(value) => value,
-                    Err(_) => {
-                        println!("Transaction ID tidak valid");
-                        continue;
-                    }
+                    None => continue,
                 };
 
-                match simulator.get_payment(id) {
+                match store.get_payment(id) {
                     Some(payment) => {
-
-                        println!("\nPayment Detail");
-                        println!("--------------------------");
-                        println!("ID       : {}", payment.id);
-                        println!("Customer : {}", payment.customer);
-                        println!("Amount   : Rp{}", payment.amount);
-                        println!("Status   : {:?}", payment.status);
-                        println!("--------------------------");
+                        print_payment(payment);
                     }
 
                     None => {
                         println!("Transaksi tidak ditemukan");
                     }
                 }
-
-                
             }
 
-            "5" => {
+            // LIST PAYMENTS
+            "6" => {
+                let payments = store.get_all_payments();
 
-                println!("\n--- ALL PAYMENTS ---");
-
-                let all_payments = simulator.get_all_payments();
-
-                if all_payments.is_empty() {
+                if payments.is_empty() {
                     println!("Belum ada transaksi");
                 } else {
-                    for payment in all_payments {
-                        println!("--------------------------");
-                        println!("ID       : {}", payment.id);
-                        println!("Customer : {}", payment.customer);
-                        println!("Amount   : Rp{}", payment.amount);
-                        println!("Status   : {:?}", payment.status);
-                    }
+                    println!("\n--- ALL TRANSACTIONS ---");
 
-                    println!("--------------------------");
+                    for payment in payments {
+                        println!(
+                            "{} | {} | Rp{} | {:?}",
+                            payment.id, payment.customer.name, payment.amount, payment.status
+                        );
+                    }
                 }
             }
 
-            "6" => {
-
-                println!("\nTerima kasih!");
+            // EXIT
+            "7" => {
+                println!("Terima kasih!");
                 break;
             }
 
             _ => {
-                println!("Menu tidak tersedia")
+                println!("Menu tidak tersedia");
             }
         }
+    }
+}
+
+// ==========================================
+// 14. UNIT TESTS
+// ==========================================
+
+#[cfg(test)]
+mod tests {
+
+    use super::*;
+
+    fn test_path() -> PathBuf {
+        std::env::temp_dir().join(format!("rust_payment_{}.json", Uuid::new_v4()))
+    }
+
+    fn create_sample_payment(store: &mut PaymentStore) -> Payment {
+        store
+            .create_payment(
+                &MockPaymentGateway,
+                Customer {
+                    name: "Malik".to_string(),
+                },
+                150_000,
+                PaymentMethod::Qris,
+            )
+            .expect("Payment harus berhasil dibuat")
+    }
+
+    #[test]
+    fn reject_payment_below_minimum() {
+        let path = test_path();
+
+        let mut store = PaymentStore::load(path.clone()).unwrap();
+
+        let result = store.create_payment(
+            &MockPaymentGateway,
+            Customer {
+                name: "Malik".to_string(),
+            },
+            500,
+            PaymentMethod::Qris,
+        );
+
+        assert!(result.is_err());
+
+        drop(store);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn create_payment_with_uuid() {
+        let path = test_path();
+
+        let mut store = PaymentStore::load(path.clone()).unwrap();
+
+        let payment = create_sample_payment(&mut store);
+
+        assert_ne!(payment.id, Uuid::nil());
+
+        drop(store);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn payment_can_only_be_updated_once() {
+        let path = test_path();
+
+        let mut store = PaymentStore::load(path.clone()).unwrap();
+
+        let payment = create_sample_payment(&mut store);
+
+        store
+            .update_status(payment.id, PaymentStatus::Paid)
+            .unwrap();
+
+        let result = store.update_status(payment.id, PaymentStatus::Failed);
+
+        assert!(result.is_err());
+
+        assert_eq!(
+            store.get_payment(payment.id).unwrap().status,
+            PaymentStatus::Paid
+        );
+
+        drop(store);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn payment_is_persisted_to_json() {
+        let path = test_path();
+
+        let mut store = PaymentStore::load(path.clone()).unwrap();
+
+        let payment = create_sample_payment(&mut store);
+
+        drop(store);
+
+        let loaded_store = PaymentStore::load(path.clone()).unwrap();
+
+        assert_eq!(loaded_store.get_all_payments().len(), 1);
+
+        assert!(loaded_store.get_payment(payment.id).is_some());
+
+        drop(loaded_store);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn virtual_account_instruction_is_created() {
+        let path = test_path();
+
+        let mut store = PaymentStore::load(path.clone()).unwrap();
+
+        let payment = store
+            .create_payment(
+                &MockPaymentGateway,
+                Customer {
+                    name: "Malik".to_string(),
+                },
+                200_000,
+                PaymentMethod::VirtualAccount { bank: Bank::Bca },
+            )
+            .unwrap();
+
+        assert!(matches!(
+            payment.instruction,
+            PaymentInstruction::VirtualAccount { .. }
+        ));
+
+        drop(store);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn expired_payment_cannot_be_paid_again() {
+        let path = test_path();
+
+        let mut store = PaymentStore::load(path.clone()).unwrap();
+
+        let payment = create_sample_payment(&mut store);
+
+        store
+            .update_status(payment.id, PaymentStatus::Expired)
+            .unwrap();
+
+        let result = store.update_status(payment.id, PaymentStatus::Paid);
+
+        assert!(result.is_err());
+
+        drop(store);
+        let _ = fs::remove_file(path);
     }
 }
